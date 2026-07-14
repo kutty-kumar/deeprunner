@@ -1,0 +1,160 @@
+name: dss
+
+x-app-env: &app-env
+  DSS_POSTGRES_DSN: postgresql+asyncpg://dss:dss@postgres:5432/dss
+  DSS_OPENSEARCH_URL: http://opensearch:9200
+  DSS_REDIS_URL: redis://redis:6379/0
+  DSS_KAFKA_BROKERS: redpanda:9092
+  DSS_JWT_SECRET: ${DSS_JWT_SECRET:-dev-only-insecure-secret-change-me-32b}
+  DSS_EMBEDDING_MODEL: BAAI/bge-small-en-v1.5
+  DSS_EMBEDDING_DIM: "384"
+  DSS_FUSER: ${DSS_FUSER:-rrf}
+  DSS_LOG_LEVEL: ${DSS_LOG_LEVEL:-INFO}
+  DSS_ENV: local
+  FASTEMBED_CACHE_PATH: /app/.fastembed
+
+services:
+  # --------------------------------------------------------------- postgres
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: dss
+      POSTGRES_PASSWORD: dss
+      POSTGRES_DB: dss
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dss -d dss"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # ------------------------------------------------------------- opensearch
+  opensearch:
+    image: opensearchproject/opensearch:2.18.0
+    environment:
+      # Single node: no cluster formation, no replica assignment. Dev only.
+      discovery.type: single-node
+      plugins.security.disabled: "true"
+      # 2GB heap. The HLD (§8) is explicit that 1M x 384-dim fp32 vectors + the HNSW graph
+      # lands around 3-4GB — raise this (and Docker's memory limit) before seeding at scale.
+      OPENSEARCH_JAVA_OPTS: "-Xms2g -Xmx2g"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    ports: ["9200:9200"]
+    volumes:
+      - osdata:/usr/share/opensearch/data
+    healthcheck:
+      # Yellow is the correct steady state for a single node — replicas can never be
+      # assigned with nowhere to put them. Waiting for green here would hang forever.
+      test:
+        ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 40s
+
+  # ------------------------------------------------------------------ redis
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # --------------------------------------------------------------- redpanda
+  redpanda:
+    image: redpandadata/redpanda:v24.2.13
+    command:
+      - redpanda start
+      - --smp 1
+      - --overprovisioned
+      - --node-id 0
+      - --check=false
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      # Two advertised listeners: `redpanda:9092` for containers, `localhost:19092` for the
+      # host (bench scripts, psql-style poking). A single listener cannot serve both.
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+      - "9644:9644"
+    volumes:
+      - rpdata:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  # ---------------------------------------------------------------- migrate
+  # Runs once, then exits 0. `api` and `indexer` wait for it to complete, so no service ever
+  # starts against an unmigrated schema.
+  migrate:
+    build: { context: ., target: api }
+    environment: *app-env
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  # -------------------------------------------------------------------- api
+  api:
+    build: { context: ., target: api }
+    environment: *app-env
+    # One uvicorn process is one core. The service is stateless (that is the whole point of
+    # ADR-002's design), so it scales horizontally — in k8s that is replica count; on one box it
+    # is worker count. `API_WORKERS=4` is what the 1000 QPS benchmark in bench/search.js runs on.
+    command:
+      - sh
+      - -c
+      - >
+        uvicorn dss.main:app --host 0.0.0.0 --port 8000 --no-access-log
+        --workers ${API_WORKERS:-1}
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      opensearch: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health/live', timeout=3).status==200 else 1)\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  # ---------------------------------------------------------- outbox poller
+  outbox-poller:
+    build: { context: ., target: outbox-poller }
+    environment: *app-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- indexer
+  indexer:
+    build: { context: ., target: indexer }
+    environment: *app-env
+    ports: ["8001:8001"]  # /metrics — consumer lag, the autoscale signal
+    depends_on:
+      postgres: { condition: service_healthy }
+      opensearch: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  osdata:
+  rpdata:

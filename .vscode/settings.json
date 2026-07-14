@@ -1,0 +1,34 @@
+{
+  // uv creates the venv at ./.venv. Without this, the editor lints with no interpreter at all
+  // and underlines everything — including `from __future__ import annotations`.
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+
+  // The package lives under src/ (a src-layout project), so `import dss` only resolves if the
+  // language server is told where to look. It IS pip-installed into the venv in editable mode,
+  // but Pylance resolves first-party imports from these paths, not from site-packages.
+  "python.analysis.extraPaths": ["${workspaceFolder}/src"],
+  "python.analysis.autoImportCompletions": true,
+  "python.analysis.typeCheckingMode": "basic",
+
+  // ruff is the linter AND the formatter (pyproject.toml is the single source of config).
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": {
+      "source.fixAll.ruff": "explicit",
+      "source.organizeImports.ruff": "explicit"
+    }
+  },
+
+  "python.testing.pytestEnabled": true,
+  "python.testing.unittestEnabled": false,
+  "python.testing.pytestArgs": ["tests"],
+
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/.pytest_cache": true,
+    "**/.ruff_cache": true,
+    "**/.mypy_cache": true,
+    "**/.hypothesis": true
+  }
+}

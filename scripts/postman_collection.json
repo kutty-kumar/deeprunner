@@ -1,0 +1,351 @@
+{
+  "info": {
+    "name": "Distributed Document Search Service",
+    "description": "Multi-tenant hybrid search (BM25 + kNN, fused with RRF).\n\nSETUP\n1. `make up`  — brings the stack up and creates the demo tenants\n2. `make token TENANT=acme`   -> paste into the `token_acme` collection variable\n3. `make token TENANT=globex` -> paste into `token_globex` (needed for the isolation requests)\n\nThe 'Tenant isolation' folder is the interesting one: it contains the requests that MUST fail, and the reason each must fail.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "base_url", "value": "http://localhost:8000" },
+    { "key": "token_acme", "value": "<make token TENANT=acme>" },
+    { "key": "token_globex", "value": "<make token TENANT=globex>" },
+    { "key": "doc_id", "value": "", "description": "Auto-populated by 'Ingest a document'." }
+  ],
+  "item": [
+    {
+      "name": "Documents",
+      "item": [
+        {
+          "name": "Ingest a document  →  202",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('202 Accepted, not 201', () => pm.response.to.have.status(202));",
+                  "// 201 would be a lie: the document is durable in Postgres but NOT yet in the",
+                  "// search index. `indexing_status: pending` is the honest contract (ADR-003).",
+                  "pm.test(\"indexing_status is 'pending'\", () =>",
+                  "  pm.expect(pm.response.json().indexing_status).to.eql('pending'));",
+                  "pm.collectionVariables.set('doc_id', pm.response.json().id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token_acme}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": { "raw": "{{base_url}}/documents", "host": ["{{base_url}}"], "path": ["documents"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Q3 revenue report\",\n  \"body\": \"Revenue grew 12% year over year, driven by cloud subscription growth.\",\n  \"metadata\": { \"dept\": \"finance\", \"year\": \"2026\" }\n}"
+            },
+            "description": "Writes the document AND its outbox event in ONE transaction, then returns 202.\n\nDurable, but not yet searchable. Poll `GET /documents/{id}` until `indexing_status` flips to `indexed` (usually ~1s)."
+          }
+        },
+        {
+          "name": "Get by id  →  200 (strongly consistent)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "// Reads Postgres — the system of record — not the index. This is why",
+                  "// read-your-writes works immediately even though search is eventually consistent."
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_acme}}" }],
+            "url": {
+              "raw": "{{base_url}}/documents/{{doc_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["documents", "{{doc_id}}"]
+            },
+            "description": "Reads Postgres. Strongly consistent — a document is fetchable by id the instant it is written, long before search can see it."
+          }
+        },
+        {
+          "name": "Update  →  202 (bumps version)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token_acme}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/documents/{{doc_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["documents", "{{doc_id}}"]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Q3 revenue report (revised)\",\n  \"body\": \"Revenue grew 14% after the audit adjustment.\",\n  \"metadata\": { \"dept\": \"finance\", \"year\": \"2026\" }\n}"
+            },
+            "description": "Bumps `version`, which feeds OpenSearch external versioning — that is what lets a delayed redelivery of the OLD version be rejected (409) instead of resurrecting stale text."
+          }
+        },
+        {
+          "name": "Delete  →  204 (synchronous in BOTH stores)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["pm.test('204', () => pm.response.to.have.status(204));"]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_acme}}" }],
+            "url": {
+              "raw": "{{base_url}}/documents/{{doc_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["documents", "{{doc_id}}"]
+            },
+            "description": "Index first, then Postgres, then bump the tenant cache epoch.\n\nDeletes are the one thing that is NOT async (ADR-003): an async delete leaves a window in which a deleted document is still returned by search. In a multi-tenant product that window is a data leak, not a latency optimisation."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Search",
+      "item": [
+        {
+          "name": "Hybrid search  →  200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.test('not degraded', () => pm.expect(pm.response.json().degraded).to.be.null);",
+                  "console.log('X-Cache:', pm.response.headers.get('X-Cache'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_acme}}" }],
+            "url": {
+              "raw": "{{base_url}}/search?q=quarterly income&size=10",
+              "host": ["{{base_url}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "quarterly income" },
+                { "key": "size", "value": "10" }
+              ]
+            },
+            "description": "BM25 and kNN issued CONCURRENTLY, fused in-process with RRF.\n\nResponse headers:\n- `X-Cache: HIT|MISS`\n- `X-Degraded: vector` when the semantic leg is circuit-broken (still a 200)\n- `X-RateLimit-Remaining`\n\nSend it twice: the second is a cache HIT.\n\nNote 'quarterly income' matches documents saying 'revenue' — that is the vector leg working."
+          }
+        },
+        {
+          "name": "Fuzzy — typo tolerance",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_acme}}" }],
+            "url": {
+              "raw": "{{base_url}}/search?q=kubernets&fuzzy=true&size=5",
+              "host": ["{{base_url}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "kubernets" },
+                { "key": "fuzzy", "value": "true" },
+                { "key": "size", "value": "5" }
+              ]
+            },
+            "description": "`fuzziness: AUTO` on the lexical leg — 1-2 char terms matched exactly, 3-5 allow one edit, 6+ allow two. A flat fuzziness of 2 would make 'cat' match 'car', 'bat', 'cab' and precision falls off a cliff."
+          }
+        },
+        {
+          "name": "Facets — terms aggregation",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_acme}}" }],
+            "url": {
+              "raw": "{{base_url}}/search?q=revenue&facets=dept&facets=year&size=3",
+              "host": ["{{base_url}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "revenue" },
+                { "key": "facets", "value": "dept" },
+                { "key": "facets", "value": "year" },
+                { "key": "size", "value": "3" }
+              ]
+            },
+            "description": "Facet counts are computed AFTER the tenant filter, so a tenant can never infer another tenant's cardinality from a bucket count."
+          }
+        },
+        {
+          "name": "Metadata filter",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_acme}}" }],
+            "url": {
+              "raw": "{{base_url}}/search?q=revenue&filters=dept:finance&size=5",
+              "host": ["{{base_url}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "revenue" },
+                { "key": "filters", "value": "dept:finance" },
+                { "key": "size", "value": "5" }
+              ]
+            },
+            "description": "Repeatable `field:value`. Filters are ANDed with the tenant filter and cannot widen the result set beyond it."
+          }
+        },
+        {
+          "name": "Pagination — search_after cursor",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_acme}}" }],
+            "url": {
+              "raw": "{{base_url}}/search?q=revenue&size=2&cursor=",
+              "host": ["{{base_url}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "revenue" },
+                { "key": "size", "value": "2" },
+                { "key": "cursor", "value": "", "description": "paste the `cursor` from the previous response" }
+              ]
+            },
+            "description": "`search_after`, never `from`/`size`.\n\nDeep paging with `from` makes every shard collect and sort `from + size` hits and throw nearly all of them away — at page 1000 that is a cluster-wide sort of a million documents to return ten. `search_after` is O(size) at any depth.\n\nRun once, copy `cursor` from the response into the cursor param, run again."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tenant isolation  (these MUST fail)",
+      "item": [
+        {
+          "name": "Globex fetching Acme's doc  →  404, NOT 403",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('404, not 403', () => pm.response.to.have.status(404));",
+                  "// A 403 would CONFIRM the id exists — an enumeration oracle. It has to be",
+                  "// indistinguishable from a document that never existed."
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_globex}}" }],
+            "url": {
+              "raw": "{{base_url}}/documents/{{doc_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["documents", "{{doc_id}}"]
+            },
+            "description": "404, never 403. A 403 confirms the document exists, which hands an attacker an id-enumeration oracle."
+          }
+        },
+        {
+          "name": "IDOR: Globex's token + ?tenant=acme  →  403",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('403 tenant_mismatch', () => pm.response.to.have.status(403));",
+                  "pm.test('typed error code', () =>",
+                  "  pm.expect(pm.response.json().error.code).to.eql('tenant_mismatch'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token_globex}}" }],
+            "url": {
+              "raw": "{{base_url}}/search?q=revenue&tenant=acme",
+              "host": ["{{base_url}}"],
+              "path": ["search"],
+              "query": [
+                { "key": "q", "value": "revenue" },
+                { "key": "tenant", "value": "acme" }
+              ]
+            },
+            "description": "THE security test.\n\nThe assignment specifies `?tenant=`. We accept it for compatibility and we do NOT trust it: tenant identity comes from the validated JWT claim, and the query param is checked against it and 403'd on mismatch.\n\nTrusting the param would be IDOR-as-a-feature. Every attempt is audit-logged and increments `dss_cross_tenant_attempts_total`."
+          }
+        },
+        {
+          "name": "No token  →  401",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["pm.test('401', () => pm.response.to.have.status(401));"]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/search?q=revenue",
+              "host": ["{{base_url}}"],
+              "path": ["search"],
+              "query": [{ "key": "q", "value": "revenue" }]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Operations",
+      "item": [
+        {
+          "name": "Liveness  →  always 200",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/health/live", "host": ["{{base_url}}"], "path": ["health", "live"] },
+            "description": "Deliberately checks nothing. A liveness probe that checks dependencies restarts a healthy pod because a database blipped — turning a partial outage into a total one."
+          }
+        },
+        {
+          "name": "Readiness  →  200 | 503",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/health/ready", "host": ["{{base_url}}"], "path": ["health", "ready"] },
+            "description": "Per-dependency status.\n\n`degraded` (e.g. the embedder is circuit-broken, BM25 still serving) returns **200** — the service is usable. Only a Postgres or lexical-leg failure returns 503.\n\nGetting that distinction right is the difference between a load balancer that helps and one that black-holes a working service."
+          }
+        },
+        {
+          "name": "Metrics  →  Prometheus",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/metrics", "host": ["{{base_url}}"], "path": ["metrics"] },
+            "description": "Look for `dss_degraded_total` (is the vector leg falling over?), `dss_cross_tenant_attempts_total` (any non-zero value is an IDOR attempt worth alerting on), and `dss_kafka_consumer_lag` on the indexer's own endpoint at :8001 (the autoscale signal)."
+          }
+        },
+        {
+          "name": "OpenAPI docs",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/docs", "host": ["{{base_url}}"], "path": ["docs"] }
+          }
+        }
+      ]
+    }
+  ]
+}

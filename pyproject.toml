@@ -1,0 +1,108 @@
+[project]
+name = "dss"
+version = "0.1.0"
+description = "Distributed multi-tenant document search service"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30",
+    "alembic>=1.14",
+    "opensearch-py[async]>=2.8",
+    # The [lz4] extra pulls in `cramjam`, which is what aiokafka >=0.12 actually probes for.
+    # (The standalone `lz4` package is NOT it — aiokafka moved off it, and installing `lz4`
+    # leaves has_lz4() returning False while the import succeeds, which is a confusing 20
+    # minutes for whoever hits it next.)
+    "aiokafka[lz4]>=0.12",
+    "redis>=5.2",
+    "fastembed>=0.4",
+    "tenacity>=9.0",
+    "pybreaker>=1.2",
+    "structlog>=24.4",
+    "prometheus-fastapi-instrumentator>=7.0",
+    "prometheus-client>=0.21",
+    "pyjwt>=2.10",
+    "httpx>=0.28",
+    "orjson>=3.10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "testcontainers[postgres,redis,opensearch,kafka]>=4.9",
+    "hypothesis>=6.122",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-pyyaml",
+]
+bench = [
+    "ranx>=0.3.20",
+    "numpy>=1.26",
+    "faker>=33.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dss"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "ASYNC", "S", "C4", "RUF"]
+ignore = ["S101"]  # assert is fine in tests
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S311"]
+"bench/**" = ["S311", "T201"]
+# The relevance corpus is natural-language prose used as evaluation data. Hard-wrapping a
+# sentence at column 100 makes the corpus harder to read and review than the long line does,
+# and the whole value of that file is that a human can check the judgements by eye.
+"bench/relevance.py" = ["S311", "T201", "E501"]
+
+# ---------------------------------------------------------------- mypy
+# CLAUDE.md: strict on interfaces/ and services/ — the seams that matter.
+[tool.mypy]
+python_version = "3.12"
+files = ["src/dss"]
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["dss.interfaces.*", "dss.services.*"]
+strict = true
+disallow_any_explicit = false
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+# `tests` is a package so the contract suite can share fixtures/helpers across modules
+# (tests.conftest, tests.unit.test_degradation) rather than duplicating stubs.
+pythonpath = ["."]
+asyncio_mode = "auto"
+# Session scope for both: the OpenSearch container fixture is session-scoped and async, so it
+# must live on the same event loop as the tests that use it. With a function-scoped loop,
+# pytest-asyncio raises ScopeMismatch and every container-backed test errors at setup.
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+markers = [
+    "integration: requires docker (testcontainers)",
+    "contract: the retriever contract suite — the spec",
+]
+
+[tool.coverage.run]
+source = ["src/dss"]
+branch = true

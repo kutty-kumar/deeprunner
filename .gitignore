@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Tooling caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Secrets. `.env.example` is committed; `.env` is not.
+.env
+
+# Bench artefacts
+bench/results/
+*.k6.json
+
+# OS
+.DS_Store
+
+# IDE — machine-specific; run `make idea` instead.
+.idea/
