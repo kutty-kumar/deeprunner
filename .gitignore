@@ -24,3 +24,4 @@ bench/results/
 
 # IDE — machine-specific; run `make idea` instead.
 .idea/
+CLAUDE.md
